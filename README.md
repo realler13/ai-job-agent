@@ -177,6 +177,13 @@ See [docs/CONFIGURING.md](docs/CONFIGURING.md) for the field-by-field guide.
   LinkedIn that recovers is picked up again; one summary line goes to the
   log. Glassdoor's posting pages and the Workday, Apple and Built In boards
   have their own stops and time budgets.
+- **LinkedIn job pages for new jobs only** — the LinkedIn searches read no job
+  pages; `linkedin_details.py` reads the page of a result only when its link is
+  not in the database yet, a few seconds apart, with a cooldown after a 429.
+  jobspy used to read all 20 pages of every search, nearly all of them jobs
+  already saved, and its retries on LinkedIn's refusals ran searches into the
+  time limit. A job whose page cannot be read waits for the next run instead
+  of being saved (and graded) without its text.
 - **Posting text for list-only boards** — Glassdoor, ZipRecruiter and several
   niche boards list a job without its posting. For the jobs that make a tier,
   the text is looked up before the documents and the digest: another saved

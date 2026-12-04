@@ -20,6 +20,7 @@ load_dotenv()
 from jobspy import scrape_jobs
 from .config import KEYWORDS, SEARCH_SITES, SITE_MIN_GAP_SEC, ALLOWED_LOCATIONS, EXCLUDE_PHRASES, KEYWORD_TO_CATEGORY, AUTO_GENERATE_CV_CL, AUTO_SEND_EMAIL, EMAIL_RECIPIENTS, REMOTE_SECOND_PASS, REMOTE_PASS_SITES, REMOTE_PASS_KEYWORDS, BROWSER_SCRAPE_KEYWORDS, SECONDARY_SECOND_PASS, SECONDARY_PASS_LOCATION, SECONDARY_PASS_KEYWORDS_EXTRA, DEFAULT_GENERATION_MODEL
 from .config import SITE_BREAKER_TRIP
+from .linkedin_details import LinkedInDetails
 from .candidate_profile import SEARCH
 from .utils import (setup_logging, load_proxies,
                     company_tokens, location_key, dedup_scraped_jobs)
@@ -420,7 +421,7 @@ def _site_breakers() -> dict:
 def _parallel_jobspy_pass(
     sites, keywords, kwargs_for, *,
     session, control_flags, progress_callback, db, all_jobs, limit,
-    label, base_pct, logger, breakers=None,
+    label, base_pct, logger, breakers=None, linkedin_details=None,
 ):
     """Run jobspy sites CONCURRENTLY — one worker thread per site, each
     walking the keyword list sequentially for its own site.
@@ -440,10 +441,26 @@ def _parallel_jobspy_pass(
     breakers: {site: _SiteBreaker} shared across the passes of one run. An
     open breaker's skipped keywords cost no request and no pacing sleep (its
     probes run as normal searches); the other sites' workers are untouched.
+
+    linkedin_details: the run's LinkedInDetails (shared by the passes). The
+    LinkedIn searches ask for no job pages; it reads the pages of new jobs
+    only and decides which records are saved now. A job whose page had to
+    wait and is read after a later search joins the end of the block of the
+    pass that found it: this pass's collected list, or an earlier pass's
+    block in all_jobs (LinkedInDetails.place). The dedup step keeps the first
+    copy of a job, so a copy from the home-location pass must stay ahead of a
+    secondary-metro or remote copy, and a LinkedIn copy ahead of a text-less
+    Glassdoor or ZipRecruiter copy scraped after its pass. Jobs still waiting
+    after the last pass are read or left for the next run by
+    _finish_linkedin_pages.
     """
     lock = threading.Lock()
     collected: list = []
+    found_earlier: list = []   # (record, origin): read late, found by an earlier pass
     hit_limit = threading.Event()
+
+    def _stopping():
+        return session.check_stop() or bool(control_flags and control_flags.get('stop'))
 
     def _worker(site: str):
         min_gap = SITE_MIN_GAP_SEC.get(site, 0)
@@ -494,14 +511,29 @@ def _parallel_jobspy_pass(
             elif event == "recovered":
                 logger.info(f"{site} recovered after {breaker.recovered_after} skipped searches")
 
+            li_pages = linkedin_details if site == "linkedin" else None
+            late = li_pages.retry_waiting(should_stop=_stopping) if li_pages else []
+            pairs = []
             if not jobs.empty:
                 kw_cat = KEYWORD_TO_CATEGORY.get(keyword.lower(), "")
                 recs = jobs.to_dict("records")
-                for r in recs:
-                    db.save_job(r, session_id=session.id, keyword_category=kw_cat)
+                if li_pages:
+                    pairs = li_pages.take(recs, kw_cat, should_stop=_stopping, origin=label)
+                else:
+                    pairs = [(r, kw_cat) for r in recs]
+            if late or pairs:
+                for r, cat, _origin in late:
+                    db.save_job(r, session_id=session.id, keyword_category=cat)
+                for r, cat in pairs:
+                    db.save_job(r, session_id=session.id, keyword_category=cat)
                 with lock:
-                    collected.extend(recs)
-                    if limit and len(all_jobs) + len(collected) >= limit:
+                    for r, _cat, origin in late:
+                        if origin == label:
+                            collected.append(r)
+                        else:
+                            found_earlier.append((r, origin))
+                    collected.extend(r for r, _cat in pairs)
+                    if limit and len(all_jobs) + len(found_earlier) + len(collected) >= limit:
                         hit_limit.set()
 
     threads = [
@@ -522,8 +554,27 @@ def _parallel_jobspy_pass(
             f"{label} pass: {'+'.join(sites)} in parallel — {n} jobs so far...",
             base_pct)
 
+    for rec, origin in found_earlier:
+        linkedin_details.place(all_jobs, rec, origin)
     all_jobs.extend(collected)
-    return collected
+    if linkedin_details is not None:
+        linkedin_details.mark_block_end(label, all_jobs)
+    return [rec for rec, _origin in found_earlier] + collected
+
+
+def _finish_linkedin_pages(li_details, *, db, session, control_flags, all_jobs, logger):
+    """After the last jobspy pass: the LinkedIn jobs whose page had to wait
+    get their last tries (linkedin_details.LinkedInDetails.finish). Those
+    read are saved and join the end of the block of the pass that found them
+    (LinkedInDetails.place, see _parallel_jobspy_pass); the rest are left for
+    the next run, which finds them new. A stop request ends the tries at once."""
+    def stopping():
+        return session.check_stop() or bool(control_flags and control_flags.get('stop'))
+    for rec, category, origin in li_details.finish(should_stop=stopping):
+        db.save_job(rec, session_id=session.id, keyword_category=category)
+        li_details.place(all_jobs, rec, origin)
+    li_details.report(logger)
+
 
 def dedup_baseline(db) -> tuple:
     """(existing_links, existing_pairs) for dedup_scraped_jobs, snapshotted
@@ -646,6 +697,10 @@ def run_search_session(
     # One breaker per throttle-prone site, shared by the primary, remote and
     # secondary passes.
     breakers = _site_breakers()
+    # LinkedIn job pages for new jobs only (linkedin_details.py), shared by the passes.
+    li_details = LinkedInDetails(
+        existing_links, proxies=proxies,
+        known_check=lambda link: db.get_job_id_by_link(link) is not None)
 
     # === SCRAPING PHASE: fast jobspy sites (LinkedIn, Indeed) — PARALLEL per site ===
     # One worker thread per site walking the full keyword list (see
@@ -662,13 +717,13 @@ def run_search_session(
                 location=PRIMARY_PASS_LOCATION,
                 results_wanted=results_wanted_per_site,
                 country_indeed='USA',
-                linkedin_fetch_description=True,
+                linkedin_fetch_description=False,  # li_details reads new jobs' pages
                 proxies=proxies, is_remote=False,
             ),
             session=session, control_flags=control_flags,
             progress_callback=progress_callback, db=db, all_jobs=all_jobs,
             limit=limit, label="primary", base_pct=0.30, logger=logger,
-            breakers=breakers,
+            breakers=breakers, linkedin_details=li_details,
         )
         if session.check_stop() or (control_flags and control_flags.get('stop')):
             progress_callback("Search Stopped by User.", 1.0)
@@ -780,13 +835,13 @@ def run_search_session(
                 site_name=[site], search_term=keyword,
                 location=None if site in ("linkedin", "glassdoor") else "United States",
                 is_remote=True, results_wanted=results_wanted_per_site,
-                country_indeed="USA", linkedin_fetch_description=True,
+                country_indeed="USA", linkedin_fetch_description=False,
                 proxies=proxies,
             ),
             session=session, control_flags=control_flags,
             progress_callback=progress_callback, db=db, all_jobs=all_jobs,
             limit=limit, label="remote", base_pct=0.62, logger=logger,
-            breakers=breakers,
+            breakers=breakers, linkedin_details=li_details,
         )
 
     # === SECONDARY-METRO PASS (the profile's secondary metro: its cities are in
@@ -801,14 +856,17 @@ def run_search_session(
                 site_name=[site], search_term=keyword,
                 location=SECONDARY_PASS_LOCATION, is_remote=False,
                 results_wanted=results_wanted_per_site,
-                country_indeed="USA", linkedin_fetch_description=True,
+                country_indeed="USA", linkedin_fetch_description=False,
                 proxies=proxies,
             ),
             session=session, control_flags=control_flags,
             progress_callback=progress_callback, db=db, all_jobs=all_jobs,
             limit=limit, label="secondary", base_pct=0.63, logger=logger,
-            breakers=breakers,
+            breakers=breakers, linkedin_details=li_details,
         )
+
+    _finish_linkedin_pages(li_details, db=db, session=session,
+                           control_flags=control_flags, all_jobs=all_jobs, logger=logger)
 
     # After the last jobspy pass, so the skipped count is the whole run's.
     for _b in breakers.values():

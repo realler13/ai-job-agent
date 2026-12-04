@@ -69,6 +69,53 @@ def _no_real_posting_page_fetches(monkeypatch):
         pass
 
 
+class _PassThroughLinkedInDetails:
+    """Stand-in for main.LinkedInDetails in pipeline tests: LinkedIn records
+    go through exactly as the (fake) jobspy returned them."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def take(self, records, keyword_category="", should_stop=None, origin=""):
+        return [(r, keyword_category) for r in records]
+
+    def retry_waiting(self, should_stop=None):
+        return []
+
+    def finish(self, should_stop=None):
+        return []
+
+    def mark_block_end(self, origin, all_jobs):
+        pass
+
+    def place(self, all_jobs, rec, origin):
+        all_jobs.append(rec)
+
+    def report(self, log=None):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _no_real_linkedin_pages(monkeypatch):
+    """HERMETIC-TESTS GUARD (2026-12-04). A pipeline run reads the LinkedIn job
+    page of every new LinkedIn job (linkedin_details.py). Unit tests never reach
+    LinkedIn: the default page reader answers "failed" at once, the waits are
+    zero, and the pipeline's LinkedInDetails is a pass-through, so pipeline
+    tests see LinkedIn records as their fake jobspy returned them.
+    tests/test_linkedin_details.py uses the real class with its own reader,
+    sleep and clock."""
+    try:
+        from job_agent import linkedin_details
+        monkeypatch.setattr(linkedin_details, "fetch_job_page",
+                            lambda job_id, proxies=None: ("failed", {}))
+        monkeypatch.setattr(linkedin_details, "GAP_S", 0.0)
+        monkeypatch.setattr(linkedin_details, "COOLDOWNS_S", (0,))
+        monkeypatch.setattr(linkedin_details, "DRAIN_BUDGET_S", 0)
+        monkeypatch.setattr("job_agent.main.LinkedInDetails", _PassThroughLinkedInDetails)
+    except Exception:
+        pass
+
+
 @pytest.fixture
 def tmp_db(tmp_path):
     """Provide a temporary SQLite database for testing."""

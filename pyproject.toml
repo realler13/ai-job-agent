@@ -9,7 +9,7 @@ packages = [{include = "job_agent", from = "src"}]
 
 [tool.poetry.dependencies]
 python = "^3.11"
-python-jobspy = "^1.1.82"
+python-jobspy = "1.1.82"  # pinned: see requirements.txt
 
 crawl4ai = "^0.9.2"
 playwright = "^1.60.0"

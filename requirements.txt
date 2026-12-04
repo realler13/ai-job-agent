@@ -4,7 +4,11 @@
 # GHSA-vfmq-68hx-4jfw XXE — lxml parses untrusted scraped HTML, our main
 # attack surface). scrapling stays <0.4 only because 0.4's API hasn't been
 # validated against the ZipRecruiter solve_cloudflare flow — not a dep conflict.
-python-jobspy>=1.1.82
+# Pinned: linkedin_details.py reuses jobspy 1.1.82's LinkedIn job-page parser
+# (LinkedIn._get_job_details). 1.5.0 renamed it, ignores LinkedIn's remote
+# filter and changes the records: upgrading is its own change
+# (tests/test_linkedin_details.py compares our records with jobspy's own).
+python-jobspy==1.1.82
 crawl4ai>=0.9.2  # 0.9.0 fixed GHSA-2jq4-q6vv-4cp3 (RCE); 0.9.2 relaxes lxml to <7
 playwright>=1.60.0
 scrapling>=0.3.11,<0.4
