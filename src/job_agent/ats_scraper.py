@@ -293,6 +293,7 @@ def scrape_ats_boards(
     db=None,
     run_id=None,
     deadline: float | None = None,
+    workday_known: dict | None = None,
 ) -> pd.DataFrame:
     """
     Scrape all configured ATS boards.
@@ -312,6 +313,8 @@ def scrape_ats_boards(
             while one Workday board's time budget (plus 20 s) is left before
             it; otherwise the scan stops and returns what it collected. The
             caller's SIGALRM would throw all of it away.
+        workday_known: Saved Workday postings (scraper_workday.known_workday_links)
+            — those are not downloaded again.
 
     Returns:
         DataFrame of all matching jobs
@@ -352,7 +355,7 @@ def scrape_ats_boards(
             elif ats == "smartrecruiters":
                 jobs = scrape_smartrecruiters(token, company, keywords)
             elif ats == "workday":
-                jobs = scrape_workday(token, company, keywords)
+                jobs = scrape_workday(token, company, keywords, known=workday_known)
             elif ats == "recruitee":
                 jobs = scrape_recruitee(token, company, keywords)
             elif ats == "workable":

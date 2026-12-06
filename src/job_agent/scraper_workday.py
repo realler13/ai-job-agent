@@ -38,7 +38,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import pandas as pd
 import requests
@@ -278,11 +278,63 @@ def _base_url_path(base_url: str) -> str:
     return parsed.path if parsed.path else ""
 
 
+# Postings saved on an earlier run. On a regular run almost every matching
+# posting is already in the database, and its text is never read again
+# (save_job only inserts, and the dedup drops a link it already holds), so
+# downloading it again only spends requests on a site that throttles. A listed
+# posting counts as saved when the database holds a link to the same company's
+# posting path, the part from "/job/" on, which ends in the req id. The saved
+# link need not be the one this run would build: a site name's letter case can
+# change, a company's links can be on another host
+# (wd1.myworkdaysite.com/recruiting/<company>/<site>), a board can move to
+# another data center (the wdN part of the host changes). The record keeps the
+# SAVED link, so save_job and the dedup see a link they already hold.
+def _posting_key(company_slug: str, path: str):
+    """(company, posting path) for matching a listed posting with a saved link,
+    or None when there is no company or no "/job/" part. Case, percent-encoding,
+    a query string and a trailing slash are ignored."""
+    path = unquote(path.split("?", 1)[0].split("#", 1)[0]).lower().rstrip("/")
+    i = path.find("/job/")
+    if i < 0 or not company_slug:
+        return None
+    return company_slug.lower(), path[i:]
+
+
+def known_workday_links(links) -> dict:
+    """Saved Workday posting links by _posting_key, from the run's dedup
+    baseline. The company comes from the host ("acme.wd5.myworkdayjobs.com"),
+    or, on myworkdaysite.com, from the path segment after "recruiting". When
+    several saved links share a key, the smallest is kept (any of them is in
+    the baseline)."""
+    known: dict = {}
+    for link in links:
+        if not isinstance(link, str) or "myworkday" not in link:
+            continue
+        try:
+            parsed = urlparse(link)
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            continue
+        if host.endswith("myworkdayjobs.com"):
+            slug = host.split(".")[0]
+        elif host.endswith("myworkdaysite.com"):
+            segs = [s for s in parsed.path.split("/") if s]
+            idx = [k for k, seg in enumerate(segs) if seg.lower() == "recruiting"]
+            slug = segs[idx[0] + 1] if idx and idx[0] + 1 < len(segs) else ""
+        else:
+            continue
+        key = _posting_key(slug, parsed.path)
+        if key and (key not in known or link < known[key]):
+            known[key] = link
+    return known
+
+
 def scrape_workday(
     base_url: str,
     company: str,
     keywords: list[str],
     fetch_details: bool = True,
+    known: dict | None = None,
 ) -> list[dict]:
     """
     Scrape jobs from a Workday public career site.
@@ -298,6 +350,9 @@ def scrape_workday(
         keywords: List of keyword phrases to filter by title
         fetch_details: Whether to fetch individual job details for descriptions.
                        Set False to skip detail fetches (faster but no descriptions).
+        known: Saved postings (known_workday_links of the run's baseline). A
+               matching posting already saved is not downloaded again: its
+               record carries the saved link and no description.
 
     Returns:
         List of standardized job dicts with keys:
@@ -348,6 +403,9 @@ def scrape_workday(
     prev_total = None    # total of the previous seed's first page
     repeat_total = None  # the total of a list a seed has already repeated
     list_requests = 0
+    details_fetched = 0
+    already_saved = 0
+    known = known or {}
     started = time.monotonic()
     out_of_time = False
 
@@ -470,7 +528,14 @@ def scrape_workday(
                 department = ""
                 detail_date = ""
 
-                if fetch_details and external_path:
+                saved_link = known.get(_posting_key(company_slug, external_path)) if external_path else None
+                if saved_link:
+                    # Saved on an earlier run: keep its saved link so save_job
+                    # and the dedup recognize it; its text is never read again.
+                    job_url = saved_link
+                    already_saved += 1
+                elif fetch_details and external_path:
+                    details_fetched += 1
                     time.sleep(_DETAIL_FETCH_DELAY)
                     detail_data = _fetch_job_detail(
                         host_url, company_slug, board_token, external_path, session
@@ -538,6 +603,7 @@ def scrape_workday(
     logger.info(
         f"Workday ({company}): {len(results)} matching jobs "
         f"(scanned {len(seen_paths)} unique postings, {list_requests} list requests, "
+        f"{details_fetched} postings downloaded, {already_saved} already saved, "
         f"{time.monotonic() - started:.0f}s)"
     )
     return results

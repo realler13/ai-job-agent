@@ -884,14 +884,24 @@ def run_search_session(
         # costs only Workday's results; Greenhouse, Lever, Ashby and the other
         # full-list boards (a few minutes) are already kept. The two budgets
         # add up to the single 2400 s the phase had before.
+        # Workday postings already saved are not downloaded again: on a regular
+        # run almost every match was saved on an earlier run (scraper_workday).
+        from .scraper_workday import known_workday_links
+        try:
+            workday_known = known_workday_links(list(existing_links))
+            logger.info(f"Workday: {len(workday_known)} saved postings (not downloaded again)")
+        except Exception as e:  # an optimization must never cost the run
+            logger.warning(f"Workday saved postings unavailable, every match is downloaded: {e}")
+            workday_known = {}
         ats_passes = [
             ("ATS phase (non-Workday boards)",
-             [c for c in ATS_COMPANIES if c.get("ats") != "workday"], 900),
+             [c for c in ATS_COMPANIES if c.get("ats") != "workday"], 900, {}),
             ("ATS phase (Workday boards)",
-             [c for c in ATS_COMPANIES if c.get("ats") == "workday"], 1500),
+             [c for c in ATS_COMPANIES if c.get("ats") == "workday"], 1500,
+             {"workday_known": workday_known}),
         ]
         ats_frames = []
-        for ats_label, ats_boards, ats_budget in ats_passes:
+        for ats_label, ats_boards, ats_budget, ats_extra in ats_passes:
             if not ats_boards:
                 continue
             if session.check_stop() or (control_flags and control_flags.get('stop')):
@@ -905,7 +915,7 @@ def run_search_session(
                 part = _run_with_timeout(
                     scrape_ats_boards, args=(ats_boards, keywords_list, progress_callback),
                     kwargs={"db": db, "run_id": session.id,
-                            "deadline": time.monotonic() + ats_budget - 30},
+                            "deadline": time.monotonic() + ats_budget - 30, **ats_extra},
                     timeout_sec=ats_budget, label=ats_label,
                 )
             except _ScrapeTimeout as e:

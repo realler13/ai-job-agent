@@ -354,7 +354,7 @@ COMPANIES = [
 
 def test_scrape_ats_boards_records_each_full_list_board_with_run_id(monkeypatch):
     _fake_http(monkeypatch)
-    monkeypatch.setattr("job_agent.scraper_workday.scrape_workday", lambda t, c, k: [])
+    monkeypatch.setattr("job_agent.scraper_workday.scrape_workday", lambda t, c, k, **kw: [])
     db = RecordingDB()
     scrape_ats_boards(COMPANIES, KW, db=db, run_id="run-1")
     assert [(p, t, c) for p, t, c, _ in db.calls] == [("greenhouse", "acme", "Acme"), ("lever", "lev", "Lev")]
@@ -375,7 +375,7 @@ def test_a_mocked_scraper_without_a_report_records_nothing(monkeypatch):
 
 def test_record_failure_never_stops_the_scan_but_the_phase_timeout_does(monkeypatch):
     _fake_http(monkeypatch)
-    monkeypatch.setattr("job_agent.scraper_workday.scrape_workday", lambda t, c, k: [])
+    monkeypatch.setattr("job_agent.scraper_workday.scrape_workday", lambda t, c, k, **kw: [])
     df = scrape_ats_boards(COMPANIES, KW, db=RecordingDB(raise_exc=RuntimeError("db gone")))
     assert len(df) == 2
 
@@ -462,7 +462,8 @@ def test_run_search_session_passes_db_and_run_id_and_refreshes(monkeypatch):
     assert seen["func"] is scrape_ats_boards
     # The ATS calls also carry a deadline (their own budget, minus 30 s).
     assert seen["kwargs"]["db"] is db and seen["kwargs"]["run_id"] == session.id
-    assert set(seen["kwargs"]) == {"db", "run_id", "deadline"}
+    # The last call is the Workday one: it also carries the saved postings.
+    assert set(seen["kwargs"]) == {"db", "run_id", "deadline", "workday_known"}
     assert db.refreshed == 1
 
 

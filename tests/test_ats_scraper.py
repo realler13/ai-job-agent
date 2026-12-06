@@ -506,6 +506,8 @@ class TestAtsPhaseSplit:
 
         assert [c[1] for c in calls] == [["GHCo", "LVCo"], ["WDCo"]]
         assert sum(c[2] for c in calls) == 2400
-        assert all({k: v for k, v in c[3].items() if k != "deadline"} == {"db": db, "run_id": session.id}
-                   for c in calls)
+        assert all({k: v for k, v in c[3].items() if k not in ("deadline", "workday_known")}
+                   == {"db": db, "run_id": session.id} for c in calls)
+        # Only the Workday call gets the saved postings (none here: this DB has no baseline).
+        assert "workday_known" not in calls[0][3] and calls[1][3]["workday_known"] == {}
         assert db.saved[0]["job_url"] == "http://gh/1"
